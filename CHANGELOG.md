@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows `verify-changes.js` execution for Node and Flutter/Dart projects:** resolved `npm-cli.js` via `process.execPath` instead of calling `spawnSync('npm.cmd', ...)` without a shell (which threw `EINVAL` under Node.js 20.12.2+/22+/24+ on Windows and falsely blocked every `package.json` edit with exit `2`), and resolved `dart.exe` / `dart.bat` (including Flutter's `cache/dart-sdk/bin/dart.exe`) instead of calling `spawnSync('dart', ...)` (which failed with `ENOENT` and silently skipped `dart analyze` on Windows).
+- **Standalone `-FixHooks` with `-ClaudeHome` / `-Repo` in `scripts/apply-global-claude-setup.ps1`:** ignored location and common PowerShell parameters when checking standalone `-FixHooks` mode so passing `-ClaudeHome <path> -FixHooks` repairs `settings.json` only instead of triggering a full runtime mirror, matching `CLAUDE_HOME=<path> ./scripts/apply-global-claude-setup.sh --fix-hooks`.
+- **Hook contract test coverage (`scripts/test-hooks-contract.js`, `.github/workflows/release-consistency.yml`):** added regression probes for `verify-changes.js` `package.json` (`npm run`) and `pubspec.yaml` (`dart`/`dart.bat`) execution as well as standalone `--fix-hooks` / `-FixHooks` behavior (68/68 checks), and redirected stderr inside `cmd.exe /c` during the Windows CI hook-resolution probe so Windows PowerShell 5.1 (`$ErrorActionPreference = 'Stop'`) does not abort on non-fatal hook stderr output.
+
 ---
 
 ## [9.0.0] - 2026-10-07

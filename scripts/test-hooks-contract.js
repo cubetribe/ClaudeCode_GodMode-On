@@ -578,6 +578,98 @@ without adding any real signal beyond what is already declared above.
         rmrf(fixture);
       }
     }
+
+    // Probe (d): package.json project with staged change runs npm scripts cleanly
+    // on Windows and POSIX (guards against Windows `spawnSync npm.cmd EINVAL`).
+    {
+      const fixture = makeFixtureCwd();
+      try {
+        const git = spawnSync('git', ['init', '-q'], { cwd: fixture, encoding: 'utf8' });
+        if (!git.error) {
+          spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: fixture, encoding: 'utf8' });
+          spawnSync('git', ['config', 'user.name', 'Test'], { cwd: fixture, encoding: 'utf8' });
+          fs.writeFileSync(
+            path.join(fixture, 'package.json'),
+            JSON.stringify({ name: 'ccgm-probe', version: '0.0.0', scripts: { test: 'node -e "process.exit(0)"' } })
+          );
+          spawnSync('git', ['add', 'package.json'], { cwd: fixture, encoding: 'utf8' });
+          const payload = JSON.stringify({ cwd: fixture });
+          const passRes = runScript(VERIFY_CHANGES_PATH, { stdin: payload, cwd: fixture });
+          const passZero = passRes.stdout === '' && passRes.stderr === '';
+          check(
+            'verify-changes.js: passing package.json npm script -> exit 0, zero output',
+            passRes.status === 0 && passZero,
+            passRes.status === 0 && passZero ? '' : `exit ${passRes.status}, stderr: ${truncate(passRes.stderr)}`
+          );
+          if (passRes.status !== 0 || !passZero) overallOk = false;
+
+          fs.writeFileSync(
+            path.join(fixture, 'package.json'),
+            JSON.stringify({ name: 'ccgm-probe', version: '0.0.0', scripts: { test: 'node -e "console.error(\'probe-fail\');process.exit(1)"' } })
+          );
+          spawnSync('git', ['add', 'package.json'], { cwd: fixture, encoding: 'utf8' });
+          const failRes = runScript(VERIFY_CHANGES_PATH, { stdin: payload, cwd: fixture });
+          const mentionsFailure = /npm run test/i.test(failRes.stderr) && !/EINVAL/i.test(failRes.stderr);
+          check(
+            'verify-changes.js: failing package.json npm script -> exit 2 without EINVAL',
+            failRes.status === 2 && mentionsFailure,
+            failRes.status === 2 && mentionsFailure ? '' : `exit ${failRes.status}, stderr: ${truncate(failRes.stderr)}`
+          );
+          if (failRes.status !== 2 || !mentionsFailure) overallOk = false;
+        }
+      } finally {
+        rmrf(fixture);
+      }
+    }
+
+    // Probe (e): pubspec.yaml project resolves dart (.bat/.cmd on Windows or binary on POSIX).
+    {
+      const fixture = makeFixtureCwd();
+      const fakeBin = makeFixtureCwd();
+      try {
+        const git = spawnSync('git', ['init', '-q'], { cwd: fixture, encoding: 'utf8' });
+        if (!git.error) {
+          spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: fixture, encoding: 'utf8' });
+          spawnSync('git', ['config', 'user.name', 'Test'], { cwd: fixture, encoding: 'utf8' });
+          fs.writeFileSync(path.join(fixture, 'pubspec.yaml'), 'name: ccgm_dart_probe\n');
+          spawnSync('git', ['add', 'pubspec.yaml'], { cwd: fixture, encoding: 'utf8' });
+
+          if (process.platform === 'win32') {
+            fs.writeFileSync(
+              path.join(fakeBin, 'dart.bat'),
+              '@echo off\r\necho dart-probe-error 1>&2\r\nexit /b 1\r\n'
+            );
+          } else {
+            const dartShim = path.join(fakeBin, 'dart');
+            fs.writeFileSync(dartShim, '#!/bin/sh\necho dart-probe-error >&2\nexit 1\n');
+            fs.chmodSync(dartShim, 0o755);
+          }
+
+          const envWithFakeDart = {
+            ...process.env,
+            PATH: `${fakeBin}${path.delimiter}${process.env.PATH || ''}`,
+          };
+          const payload = JSON.stringify({ cwd: fixture });
+          const dartRes = spawnSync(process.execPath, [VERIFY_CHANGES_PATH], {
+            cwd: fixture,
+            input: payload,
+            env: envWithFakeDart,
+            encoding: 'utf8',
+            timeout: 15000,
+          });
+          const caughtDartFailure = dartRes.status === 2 && /dart-probe-error/.test(dartRes.stderr || '');
+          check(
+            'verify-changes.js: failing pubspec.yaml dart analyze shim -> exit 2 (resolves dart.bat on Windows)',
+            caughtDartFailure,
+            caughtDartFailure ? '' : `exit ${dartRes.status}, stderr: ${truncate(dartRes.stderr || '')}`
+          );
+          if (!caughtDartFailure) overallOk = false;
+        }
+      } finally {
+        rmrf(fakeBin);
+        rmrf(fixture);
+      }
+    }
   } else {
     overallOk = false;
   }
@@ -785,7 +877,8 @@ without adding any real signal beyond what is already declared above.
   // gap is how a .ps1 that did not even parse shipped in v9.0.0 (#46).
   function runInstaller(claudeHome, extraArgs = []) {
     if (process.platform === 'win32') {
-      const psArgs = extraArgs.map(a => (a === '--check' ? '-Check' : a));
+      const flagMap = { '--check': '-Check', '--fix-hooks': '-FixHooks', '--no-hooks': '-NoHooks' };
+      const psArgs = extraArgs.map(a => flagMap[a] || a);
       return spawnSync(
         'powershell.exe',
         [
@@ -989,6 +1082,29 @@ without adding any real signal beyond what is already declared above.
           namesMissingAgent ? '' : `stdout: ${truncate(verifyResMissing.stdout)}`
         );
         if (!namesMissingAgent) overallOk = false;
+      } finally {
+        rmrf(claudeHome);
+      }
+    }
+
+    // Case 6: standalone --fix-hooks / -FixHooks with explicit target home only
+    // wires settings.json and does NOT mirror agents/skills.
+    {
+      const claudeHome = makeFixtureCwd();
+      try {
+        const fixRes = runInstaller(claudeHome, ['--fix-hooks']);
+        const settingsOnly =
+          fixRes.status === 0 &&
+          fs.existsSync(path.join(claudeHome, 'settings.json')) &&
+          !fs.existsSync(path.join(claudeHome, 'agents'));
+        check(
+          'installer: standalone --fix-hooks / -FixHooks wires settings.json without full file install',
+          settingsOnly,
+          settingsOnly
+            ? ''
+            : `exit ${fixRes.status}, settings=${fs.existsSync(path.join(claudeHome, 'settings.json'))}, agents=${fs.existsSync(path.join(claudeHome, 'agents'))}`
+        );
+        if (!settingsOnly) overallOk = false;
       } finally {
         rmrf(claudeHome);
       }
