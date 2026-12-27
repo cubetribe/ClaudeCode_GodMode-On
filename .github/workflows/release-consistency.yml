@@ -100,7 +100,7 @@ jobs:
           foreach ($ev in $settings.hooks.PSObject.Properties.Name) {
             foreach ($entry in $settings.hooks.$ev) {
               foreach ($h in $entry.hooks) {
-                $out = (& cmd.exe /c "echo {} | $($h.command)" 2>&1) | Out-String
+                $out = (& cmd.exe /c "echo {} | $($h.command) 2>&1") | Out-String
                 if ($out -match 'Cannot find module') {
                   "FAIL [$ev] $($h.command)"
                   $failed++
