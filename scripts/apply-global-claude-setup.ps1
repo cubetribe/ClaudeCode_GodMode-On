@@ -420,7 +420,19 @@ $repoVersion = (Get-Content -LiteralPath $srcVersion -Raw).Trim()
 
 # --- Standalone -FixHooks: only run the hook wiring, skip install/check ----
 
-if ($FixHooks -and -not $Check -and -not $PSBoundParameters.ContainsKey('NoHooks') -and $PSBoundParameters.Count -eq 1) {
+$modeParams = @(
+  $PSBoundParameters.Keys | Where-Object {
+    $_ -notin @(
+      'ClaudeHome', 'Repo',
+      'Verbose', 'Debug',
+      'ErrorAction', 'WarningAction', 'InformationAction',
+      'ErrorVariable', 'WarningVariable', 'InformationVariable',
+      'OutVariable', 'OutBuffer', 'PipelineVariable'
+    )
+  }
+)
+
+if ($FixHooks -and -not $Check -and -not $NoHooks -and $modeParams.Count -eq 1) {
   Write-Host "Fixing hook wiring in $dstSettings" -ForegroundColor Cyan
   $ok = Invoke-WireHooks
   if ($ok) { exit 0 } else { exit 1 }

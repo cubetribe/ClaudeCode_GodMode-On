@@ -53,13 +53,14 @@ const NPM_SCRIPT_ORDER = ['typecheck', 'lint', 'test', 'build'];
  * Run a command with a timeout. Never throws.
  * Returns { ok, timedOut, status, stdout, stderr, missing }.
  */
-function runCommand(cmd, args, cwd) {
+function runCommand(cmd, args, cwd, options = {}) {
   let res;
   try {
     res = spawnSync(cmd, args, {
       cwd,
       encoding: 'utf8',
       timeout: PER_CHECK_TIMEOUT_MS,
+      windowsVerbatimArguments: Boolean(options.windowsVerbatimArguments),
     });
   } catch (e) {
     return { ok: false, timedOut: false, status: null, stdout: '', stderr: String(e && e.message || e), missing: true };
@@ -86,9 +87,96 @@ function runCommand(cmd, args, cwd) {
   };
 }
 
-function isOnPath(bin) {
+function wherePaths(bin) {
   const probe = spawnSync(process.platform === 'win32' ? 'where' : 'which', [bin], { encoding: 'utf8' });
-  return !probe.error && probe.status === 0;
+  if (probe.error || probe.status !== 0 || !probe.stdout) return [];
+  return probe.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function isOnPath(bin) {
+  return wherePaths(bin).length > 0;
+}
+
+/**
+ * Resolve an executable invocation for `npm run <scriptName> --silent`.
+ * On Windows under Node.js 20.12.2+ / 22+ / 24+ (CVE-2024-27980), direct
+ * `spawnSync('npm.cmd', ...)` without a shell throws `EINVAL`. Prefer invoking
+ * `npm-cli.js` directly via `process.execPath` so no `cmd.exe` shell is needed.
+ */
+function resolveNpmInvocation(scriptName) {
+  if (process.platform !== 'win32') {
+    return { cmd: 'npm', args: ['run', scriptName, '--silent'] };
+  }
+
+  const candidateDirs = [path.dirname(process.execPath)];
+  const npmMatches = wherePaths('npm');
+  for (const match of npmMatches) {
+    candidateDirs.push(path.dirname(match));
+  }
+
+  for (const dir of candidateDirs) {
+    const npmCli = path.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (fs.existsSync(npmCli)) {
+      return { cmd: process.execPath, args: [npmCli, 'run', scriptName, '--silent'] };
+    }
+  }
+
+  const exeMatch = npmMatches.find((m) => /\.exe$/i.test(m) && fs.existsSync(m));
+  if (exeMatch) {
+    return { cmd: exeMatch, args: ['run', scriptName, '--silent'] };
+  }
+
+  const cmdMatch = npmMatches.find((m) => /\.(cmd|bat)$/i.test(m) && fs.existsSync(m));
+  if (cmdMatch) {
+    return {
+      cmd: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', `""${cmdMatch}" run ${scriptName} --silent"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Resolve an executable invocation for `dart analyze`.
+ * On Windows, Flutter and standalone Dart distributions often expose `dart.bat`
+ * on PATH; `spawnSync('dart', ...)` fails with `ENOENT` unless resolved to
+ * `dart.exe` (e.g. Flutter's `cache/dart-sdk/bin/dart.exe`) or wrapped safely.
+ */
+function resolveDartInvocation() {
+  const matches = wherePaths('dart');
+  if (matches.length === 0) return null;
+
+  if (process.platform !== 'win32') {
+    return { cmd: 'dart', args: ['analyze'] };
+  }
+
+  const exeMatch = matches.find((m) => /\.exe$/i.test(m) && fs.existsSync(m));
+  if (exeMatch) {
+    return { cmd: exeMatch, args: ['analyze'] };
+  }
+
+  for (const match of matches) {
+    const flutterSdkDart = path.join(path.dirname(match), 'cache', 'dart-sdk', 'bin', 'dart.exe');
+    if (fs.existsSync(flutterSdkDart)) {
+      return { cmd: flutterSdkDart, args: ['analyze'] };
+    }
+  }
+
+  const batMatch = matches.find((m) => /\.(bat|cmd)$/i.test(m) && fs.existsSync(m));
+  if (batMatch) {
+    return {
+      cmd: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', `""${batMatch}" analyze"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+
+  return { cmd: matches[0], args: ['analyze'] };
 }
 
 function truncate(output, maxLines = 20) {
@@ -133,10 +221,14 @@ function checkNpmProject(cwd, report) {
 
   if (toRun.length === 0) return; // project defines none of these -> nothing to run
 
-  const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-
   for (const name of toRun) {
-    const result = runCommand(npmBin, ['run', name, '--silent'], cwd);
+    const invocation = resolveNpmInvocation(name);
+    if (!invocation) {
+      report.timeouts.push(`npm run ${name}: npm not available - skipped`);
+      continue;
+    }
+
+    const result = runCommand(invocation.cmd, invocation.args, cwd, invocation);
 
     if (result.timedOut) {
       report.timeouts.push(`npm run ${name} (>${Math.round(PER_CHECK_TIMEOUT_MS / 1000)}s)`);
@@ -158,12 +250,13 @@ function checkNpmProject(cwd, report) {
  * pubspec.yaml project: dart analyze, only if `dart` is on PATH.
  */
 function checkDartProject(cwd, report) {
-  if (!isOnPath('dart')) {
+  const invocation = resolveDartInvocation();
+  if (!invocation) {
     report.timeouts.push('dart analyze: dart not on PATH - skipped');
     return;
   }
 
-  const result = runCommand('dart', ['analyze'], cwd);
+  const result = runCommand(invocation.cmd, invocation.args, cwd, invocation);
 
   if (result.timedOut) {
     report.timeouts.push(`dart analyze (>${Math.round(PER_CHECK_TIMEOUT_MS / 1000)}s)`);
